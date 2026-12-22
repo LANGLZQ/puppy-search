@@ -1,0 +1,9 @@
+[project]
+name = "puppy-search"
+version = "1.1.0"
+description = "小狗搜索：自有爬虫、FTS5索引、BM25排序的搜索引擎（无广告）"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+puppy-search = "searchcore.cli:main"
