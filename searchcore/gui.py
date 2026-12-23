@@ -2,7 +2,8 @@
 import threading, webbrowser
 import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
-from .core import Crawler, RecrawlScheduler, feed_seeds, instant_answer
+from .core import (BANG_HELP, Crawler, DSLError, RecrawlScheduler,
+                   feed_seeds, instant_answer)
 
 
 def run_gui(index):
@@ -19,6 +20,10 @@ def run_gui(index):
     entry.pack(side="left", fill="x", expand=True, padx=8)
     private = tk.BooleanVar()
     ttk.Checkbutton(top, text="隐私", variable=private).pack(side="left")
+    hybrid = tk.BooleanVar()
+    ttk.Checkbutton(top, text="混合语义", variable=hybrid).pack(side="left")
+    use_sitemap = tk.BooleanVar(value=True)
+    ttk.Checkbutton(top, text="sitemap", variable=use_sitemap).pack(side="left")
 
     status = ttk.Label(root, text="", padding=(10, 2))
     status.pack(side="bottom", fill="x")
@@ -44,7 +49,8 @@ def run_gui(index):
         q = qvar.get().strip()
         if not q:
             return
-        res = index.search(q, per_page=20, record=not private.get())
+        res = index.search(q, per_page=20, record=not private.get(),
+                           mode="hybrid" if hybrid.get() else "keyword")
         out.delete("1.0", "end")
         inst = instant_answer(q)
         if inst:
@@ -52,10 +58,23 @@ def run_gui(index):
         dym = index.did_you_mean(q)
         if dym and res["total"] < 3:
             out.insert("end", f"你是不是要找：{dym}\n\n")
-        out.insert("end", f"共 {res['total']} 条\n\n")
+        out.insert("end", f"共 {res['total']} 条\n")
+        fac = res.get("facets", {})
+        if fac.get("sites"):
+            out.insert("end", "分面 站点：" + " · ".join(
+                f"{f['site']}({f['count']})" for f in fac["sites"])
+                + " | 类型：" + " · ".join(
+                f"{f['kind']}({f['count']})" for f in fac["kinds"])
+                + " | 时间：" + " · ".join(
+                f"{f['label']}({f['count']})"
+                for f in fac["times"]["ranges"] if f["count"]) + "\n")
+        if res.get("expanded_terms"):
+            out.insert("end", f"同义词扩展：{res['expanded_terms']}\n")
+        out.insert("end", "\n")
         for r in res["results"]:
             tag = "本地文件" if r["source"] == "file" else r["kind"]
-            out.insert("end", f"{r['title']}  [{tag}]\n", "title")
+            extra = f" +{r['dupes']}相似已折叠" if r.get("dupes") else ""
+            out.insert("end", f"[{r['id']}] {r['title']}  [{tag}]{extra}\n", "title")
             out.insert("end", r["url"] + "\n", "url")
             for i, seg in enumerate(r["snippet"].split("**")):
                 out.insert("end", seg, "hl" if i % 2 else "")
@@ -77,7 +96,8 @@ def run_gui(index):
 
     def do_crawl():
         seeds = index.stats()["seeds"]
-        bg(lambda: Crawler(index, delay=1.0, max_pages=50, max_depth=2).crawl(seeds),
+        bg(lambda: Crawler(index, delay=1.0, max_pages=50, max_depth=2).crawl(
+               seeds, use_sitemap=use_sitemap.get()),
            lambda r: f"爬取完成：抓了 {r['crawled']} 页，更新索引 {r['updated']} 篇，"
                      f"robots 跳过 {r['skipped_robots']}，错误 {r['errors']}")
 
@@ -88,7 +108,8 @@ def run_gui(index):
                 lines.append(f"[{s['category']}] {s['name'] or s['url']}："
                              f"抓 {r['crawled']} 更新 {r['updated']}")
                 root.after(0, lambda: show("🌱 自动喂种子中…\n" + "\n".join(lines)))
-        bg(lambda: feed_seeds(index, progress=prog),
+        bg(lambda: feed_seeds(index, progress=prog,
+                              use_sitemap=use_sitemap.get()),
            lambda r: "🌱 自动喂种子完成\n" + "\n".join(lines) +
                      f"\n\n{r['seeds']} 个站，抓 {r['crawled']} 页，更新 {r['updated']} 篇，"
                      f"索引共 {r['docs']} 篇。现在可以搜了。")
@@ -178,6 +199,78 @@ def run_gui(index):
                lambda r: f"本地索引完成：新增/更新 {r['indexed']} 个文件，"
                          f"未变化跳过 {r['unchanged']} 个")
 
+    def do_weights():
+        site = simpledialog.askstring(
+            "站点权重", "域名（如 example.com）：", parent=root)
+        if not site:
+            return
+        act = simpledialog.askstring(
+            "站点权重", "输入权重 -3..3，或 block=屏蔽，remove=删除：",
+            parent=root)
+        if act is None:
+            return
+        act = act.strip().lower()
+        if act == "block":
+            index.set_site_weight(site, 0, blocked=True)
+        elif act == "remove":
+            index.remove_site_weight(site)
+        else:
+            try:
+                index.set_site_weight(site, float(act))
+            except ValueError:
+                messagebox.showerror("出错", "权重要是数字 / block / remove")
+                return
+        lines = ["⚖️ 站点权重（Goggles 式，正加分负降权）"] + [
+            f"{w['site']}  {w['weight']:+g}" + (" [屏蔽]" if w["blocked"] else "")
+            for w in index.list_site_weights()]
+        show("\n".join(lines) if len(lines) > 1 else "暂无自定义权重")
+
+    def do_health():
+        h = index.health()
+        st = index.stats()
+        show(f"索引健康：{h['status']}（{'；'.join(h['reasons'])}）\n"
+             f"文档 {st['docs']} 篇 · {st['sites']} 个站点 · 图片 {st['images']}"
+             f" · 数据库 {st['db_mb']} MB\n"
+             f"平均正文 {st['avg_body_chars']} 字 · 90天未更新 {st['stale_docs_90d']} 篇"
+             f" · 同义词组 {st['synonym_groups']} 组\n"
+             f"类型分布：{st['kinds']}")
+
+    def do_synonyms():
+        act = simpledialog.askstring(
+            "同义词", "加同义词填「词=同义词」，只看词典直接确定：",
+            parent=root)
+        if act and "=" in act:
+            a, b = act.split("=", 1)
+            try:
+                index.add_synonym(a, b)
+            except ValueError as e:
+                messagebox.showerror("出错", str(e))
+                return
+        data = index.list_synonyms()
+        show(f"同义词词典（{len(data['groups'])} 组，查询自动扩展）\n"
+             + "\n".join(" = ".join(g) for g in data["groups"]))
+
+    def do_dsl():
+        raw = simpledialog.askstring(
+            "DSL 查询",
+            'JSON，如 {"query":{"bool":{"must":[{"match":"搜索引擎"}],'
+            '"must_not":[{"term":{"kind":"video"}}]}}}',
+            parent=root)
+        if not raw:
+            return
+        try:
+            res = index.search_dsl(raw)
+        except DSLError as e:
+            messagebox.showerror("DSL 错误", str(e))
+            return
+        lines = [f"DSL 命中 {res['total']} 条（{res['took_ms']} ms）", ""]
+        for r in res["results"]:
+            lines.append(f"[{r['id']}] {r['title']}  分{r['score']}")
+            lines.append(r["url"])
+            lines.append(r["snippet"])
+            lines.append("")
+        show("\n".join(lines))
+
     def do_hot():
         lines = ["🔥 热搜（本地统计）"] + [f"{h['q']}  {h['count']} 次" for h in index.hot()]
         lines += ["", "⭐ 收藏"] + [f"{f['title'] or f['url']}\n  {f['url']}"
@@ -192,17 +285,25 @@ def run_gui(index):
         out.configure(bg=bgc, fg=fgc, insertbackground=fgc)
 
     bar = ttk.Frame(root, padding=(10, 0)); bar.pack(fill="x")
+    bar2 = ttk.Frame(root, padding=(10, 4)); bar2.pack(fill="x")
     ttk.Button(top, text="搜索", command=do_search).pack(side="left", padx=4)
     for label, cmd in [("🌱 自动喂种子", do_feed), ("种子管理", do_seeds),
                        ("定时重爬", do_schedule), ("爬种子站点", do_crawl),
                        ("索引本地文件夹", do_files),
-                       ("热搜/收藏/历史", do_hot), ("深色", toggle_dark),
+                       ("热搜/收藏/历史", do_hot), ("站点权重", do_weights),
+                       ("深色", toggle_dark),
                        ("打开网页版", lambda: webbrowser.open("http://127.0.0.1:8765/"))]:
         ttk.Button(bar, text=label, command=cmd).pack(side="left", padx=3)
+    ttk.Label(bar2, text="高级：").pack(side="left")
+    for label, cmd in [("索引健康", do_health), ("同义词", do_synonyms),
+                       ("DSL查询", do_dsl)]:
+        ttk.Button(bar2, text=label, command=cmd).pack(side="left", padx=3)
     entry.bind("<Return>", do_search)
     entry.focus_set()
     show("搜自己爬的索引。先点「🌱 自动喂种子」一键装内置清单并爬取建索引。\n"
          "高级语法：\"短语\" -排除 site:域名 filetype:md kind:video/news/file\n"
-         "试试算 12*8 或 5 km to mile")
+         "试试 12*8、5 km to mile、翻译 puppy、今天星期几\n"
+         + BANG_HELP + "\n"
+         "v1.4：bang 快捷/RSS 摄入(CLI rss)/评分解释 explain/OpenSearch")
     refresh_status()
     root.mainloop()
